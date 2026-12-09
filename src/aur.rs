@@ -243,20 +243,16 @@ impl Aur {
 
     /// Clone, review and build one AUR package (or package base) without
     /// installing it. Used by `rei aur build`.
-    pub fn build(
-        &self,
-        rei: &Rei,
-        cfg: &Config,
-        name: &str,
-        opts: &AurOptions,
-    ) -> Result<Vec<PathBuf>> {
+    pub fn build(&self, cfg: &Config, name: &str, opts: &AurOptions) -> Result<Vec<PathBuf>> {
         if ui::is_root() {
             bail!("run AUR builds as your user; makepkg refuses root");
         }
         validate_name(name)?;
         let entry = BuildEntry::from_meta(self.info(name)?);
         let prepared = self.review(cfg, &entry, opts)?;
-        self.check_deps(rei, &prepared.srcinfo, opts.skip_deps)?;
+        let rei = Rei::open(cfg.clone())?;
+        self.check_deps(&rei, &prepared.srcinfo, opts.skip_deps)?;
+        drop(rei);
         self.build_prepared(&prepared, &entry, opts)
     }
 

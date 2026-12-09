@@ -778,13 +778,12 @@ fn run_aur(command: AurCommand, config: Config, assume_yes: bool) -> Result<()> 
             no_sandbox,
             skip_deps,
         } => {
-            let rei = alpm::Rei::open(config.clone())?;
             let opts = AurOptions {
                 yes: assume_yes,
                 sandbox: resolve_sandbox(sandbox, no_sandbox, config.aur_sandbox),
                 skip_deps,
             };
-            let packages = aur.build(&rei, &config, &package, &opts)?;
+            let packages = aur.build(&config, &package, &opts)?;
             for pkg in packages {
                 println!("{}", pkg.display());
             }
