@@ -301,6 +301,7 @@ impl Aur {
         if !opts.skip_deps && !plan.repo_deps.is_empty() {
             ui::section("repository dependencies");
             ui::info(&format!("installing {}", plan.repo_deps.join(" ")));
+            check_lock(cfg)?;
             run_sudo_install(&plan.repo_deps, opts.yes, true)?;
         }
 
@@ -313,6 +314,7 @@ impl Aur {
             // Never hold a libalpm handle while makepkg or a sudo child runs.
             drop(current);
             let packages = self.build_prepared(&prepared, &entry, opts)?;
+            check_lock(cfg)?;
             install_local(&packages, opts.yes, index + 1 < total)?;
             current = Rei::open(cfg.clone())?;
         }
@@ -758,6 +760,18 @@ fn install_local(packages: &[PathBuf], yes: bool, as_deps: bool) -> Result<()> {
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(" ")
+        );
+    }
+    Ok(())
+}
+
+fn check_lock(cfg: &Config) -> Result<()> {
+    let lock = cfg.db_path.join("db.lck");
+    if lock.exists() {
+        bail!(
+            "{} exists; another pacman/rei may be running. If not, remove it with: sudo rm {}",
+            lock.display(),
+            lock.display()
         );
     }
     Ok(())
