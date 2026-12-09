@@ -261,8 +261,10 @@ impl Aur {
     }
 
     /// Resolve, review, build and install an AUR package together with the
-    /// repository and AUR dependencies it needs.
-    pub fn install(&self, rei: &Rei, cfg: &Config, name: &str, opts: &AurOptions) -> Result<()> {
+    /// repository and AUR dependencies it needs. The planning handle is
+    /// dropped before any privileged child process runs, so `sudo rei install`
+    /// can take the libalpm lock cleanly.
+    pub fn install(&self, cfg: &Config, name: &str, opts: &AurOptions) -> Result<()> {
         if ui::is_root() {
             bail!(
                 "run 'rei aur install' as your user; it builds with makepkg and elevates for the install"
@@ -276,7 +278,10 @@ impl Aur {
                 ..Plan::default()
             }
         } else {
-            self.plan(rei, name)?
+            let rei = Rei::open(cfg.clone())?;
+            let plan = self.plan(&rei, name)?;
+            drop(rei);
+            plan
         };
 
         print_plan(&plan);
@@ -309,6 +314,8 @@ impl Aur {
             if !opts.skip_deps {
                 self.check_deps(&current, &prepared.srcinfo, false)?;
             }
+            // Never hold a libalpm handle while makepkg or a sudo child runs.
+            drop(current);
             let packages = self.build_prepared(&prepared, &entry, opts)?;
             install_local(&packages, opts.yes, index + 1 < total)?;
             current = Rei::open(cfg.clone())?;

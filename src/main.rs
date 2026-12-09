@@ -662,6 +662,23 @@ fn run(cli: Cli) -> Result<()> {
             if !rei.config.gpg_dir.is_dir() {
                 ui::warn("run pacman-key --init / --populate to create the keyring");
             }
+            let lock = rei.config.db_path.join("db.lck");
+            println!(
+                "  {} {}",
+                ui::label("database lock:", 16),
+                if lock.exists() {
+                    ui::yellow("present")
+                } else {
+                    ui::green("clear")
+                }
+            );
+            if lock.exists() {
+                ui::warn(&format!(
+                    "{} exists; if no pacman/rei is running, remove it with: sudo rm {}",
+                    lock.display(),
+                    lock.display()
+                ));
+            }
         }
         Command::Aur { command } => return run_aur(command, config, assume_yes),
         Command::InstallLocal { packages, as_deps } => {
@@ -778,13 +795,12 @@ fn run_aur(command: AurCommand, config: Config, assume_yes: bool) -> Result<()> 
             no_sandbox,
             skip_deps,
         } => {
-            let rei = alpm::Rei::open(config.clone())?;
             let opts = AurOptions {
                 yes: assume_yes,
                 sandbox: resolve_sandbox(sandbox, no_sandbox, config.aur_sandbox),
                 skip_deps,
             };
-            aur.install(&rei, &config, &package, &opts)?;
+            aur.install(&config, &package, &opts)?;
         }
     }
     Ok(())
