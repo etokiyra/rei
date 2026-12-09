@@ -5,10 +5,13 @@ mod download;
 mod safety;
 mod ui;
 
+use std::io::IsTerminal;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use serde_json::json;
@@ -21,17 +24,30 @@ use crate::config::Config;
 #[command(
     name = "rei",
     version,
+    propagate_version = true,
+    disable_version_flag = true,
     about = "A fast, safe package manager for Arch-based distributions",
     long_about = None,
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_help = "Shortcuts (one letter means one thing):\n  -i install    -r remove    -s sync      -u upgrade    -su update\n  -f search     -q info      -l list      -p files      -w owns\n  -o orphans    -or autoremove    -c clean    -d doctor\n  -af aur search    -aq aur info    -ai aur install    -ab aur build\n\nGlobal: -y/--yes, -n/--no-color, -v/--version"
 )]
 struct Cli {
+    /// Print version.
+    #[arg(
+        short = 'v',
+        long = "version",
+        action = clap::ArgAction::Version,
+        required = false,
+        global = true
+    )]
+    _version: Option<bool>,
+
     /// Disable coloured output.
-    #[arg(long, global = true)]
+    #[arg(long, short = 'n', global = true)]
     no_color: bool,
 
     /// Answer yes to transaction and AUR safety prompts.
-    #[arg(long, global = true)]
+    #[arg(long, short = 'y', global = true)]
     yes: bool,
 
     #[command(subcommand)]
@@ -41,6 +57,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Search the configured repositories.
+    #[command(alias = "find", alias = "f")]
     Search {
         query: Vec<String>,
         #[arg(long, default_value_t = 50)]
@@ -49,17 +66,20 @@ enum Command {
         json: bool,
     },
     /// Show package information.
+    #[command(alias = "show", alias = "query", alias = "q")]
     Info {
         package: String,
         #[arg(long)]
         json: bool,
     },
     /// List installed packages.
+    #[command(alias = "ls", alias = "l")]
     List {
         #[arg(long)]
         json: bool,
     },
     /// Install packages from the repositories or local package files.
+    #[command(alias = "add", alias = "i")]
     Install {
         packages: Vec<String>,
         /// Only download the required packages into the cache.
@@ -68,30 +88,48 @@ enum Command {
         /// Reinstall packages that are already up to date.
         #[arg(long)]
         reinstall: bool,
+        /// Mark the installed packages as dependencies instead of explicit.
+        #[arg(long = "asdeps", alias = "as-deps")]
+        as_deps: bool,
     },
     /// Remove installed packages.
+    #[command(alias = "uninstall", alias = "rm", alias = "r")]
     Remove { packages: Vec<String> },
     /// Refresh the repository databases.
+    #[command(alias = "s", alias = "refresh")]
     Sync,
     /// Refresh the databases and upgrade the system.
+    #[command(alias = "su")]
     Update {
         #[arg(long)]
         download_only: bool,
     },
+    /// Upgrade installed packages from the already-synced databases.
+    #[command(alias = "u")]
+    Upgrade {
+        #[arg(long)]
+        download_only: bool,
+    },
     /// List the files installed by a package.
+    #[command(alias = "filelist", alias = "paths", alias = "p")]
     Files { package: String },
     /// Show which package owns a file.
+    #[command(alias = "whoowns", alias = "w")]
     Owns { path: String },
     /// List packages installed as dependencies that nothing needs.
+    #[command(alias = "orphan", alias = "o")]
     Orphans,
     /// Remove orphaned packages.
+    #[command(alias = "autoclean", alias = "or")]
     Autoremove,
     /// Remove downloaded package files from the cache.
+    #[command(alias = "c")]
     Clean {
         #[arg(long)]
         yes: bool,
     },
     /// Run package-manager health checks.
+    #[command(alias = "check", alias = "d")]
     Doctor,
     /// Work with AUR packages.
     Aur {
@@ -102,12 +140,17 @@ enum Command {
     Completions { shell: Shell },
     /// Internal: install local package files as root.
     #[command(name = "_install-local", hide = true)]
-    InstallLocal { packages: Vec<PathBuf> },
+    InstallLocal {
+        packages: Vec<PathBuf>,
+        #[arg(long = "asdeps", alias = "as-deps")]
+        as_deps: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum AurCommand {
     /// Search the AUR.
+    #[command(alias = "find", alias = "f")]
     Search {
         query: Vec<String>,
         #[arg(long, default_value_t = 30)]
@@ -116,12 +159,14 @@ enum AurCommand {
         json: bool,
     },
     /// Show AUR package information.
+    #[command(alias = "query", alias = "q")]
     Info {
         package: String,
         #[arg(long)]
         json: bool,
     },
     /// Clone, review and build an AUR package.
+    #[command(alias = "b")]
     Build {
         package: String,
         #[arg(long, conflicts_with = "no_sandbox")]
@@ -132,6 +177,7 @@ enum AurCommand {
         skip_deps: bool,
     },
     /// Build and install an AUR package.
+    #[command(alias = "i")]
     Install {
         package: String,
         #[arg(long, conflicts_with = "no_sandbox")]
@@ -144,8 +190,16 @@ enum AurCommand {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(translated_args(std::env::args().collect()));
     ui::init(cli.no_color);
+
+    if needs_root(&cli.command) && !ui::is_root() {
+        if let Err(err) = elevate() {
+            ui::error(&format!("{err:#}"));
+            return ExitCode::FAILURE;
+        }
+    }
+
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -155,14 +209,138 @@ fn main() -> ExitCode {
     }
 }
 
+/// Translate lowercase pacman-style shortcuts into subcommands. Only exact
+/// spellings are accepted, so `-su` means "sync + upgrade" and `-u` means
+/// "upgrade from the databases that are already on disk".
+fn translated_args(args: Vec<String>) -> Vec<String> {
+    if args.len() < 2 {
+        return args;
+    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(args[0].clone());
+
+    for (index, arg) in args.iter().enumerate().skip(1) {
+        if matches!(
+            arg.as_str(),
+            "-y" | "--yes" | "-n" | "--no-color" | "-h" | "--help" | "-v" | "--version"
+        ) {
+            out.push(arg.clone());
+            continue;
+        }
+        if let Some(command) = shortcut(arg) {
+            out.extend(command.iter().map(|part| (*part).to_string()));
+            out.extend(args[index + 1..].iter().cloned());
+        } else {
+            out.extend(args[index..].iter().cloned());
+        }
+        return out;
+    }
+    out
+}
+
+fn shortcut(arg: &str) -> Option<&'static [&'static str]> {
+    Some(match arg {
+        "-i" => &["install"],
+        "-r" => &["remove"],
+        "-s" => &["sync"],
+        "-u" => &["upgrade"],
+        "-su" => &["update"],
+        "-f" => &["search"],
+        "-q" => &["info"],
+        "-l" => &["list"],
+        "-p" => &["files"],
+        "-w" => &["owns"],
+        "-o" => &["orphans"],
+        "-or" => &["autoremove"],
+        "-c" => &["clean"],
+        "-d" => &["doctor"],
+        "-af" => &["aur", "search"],
+        "-aq" => &["aur", "info"],
+        "-ai" => &["aur", "install"],
+        "-ab" => &["aur", "build"],
+        _ => return None,
+    })
+}
+
+fn needs_root(command: &Command) -> bool {
+    match command {
+        Command::Install { packages, .. } => !packages.is_empty(),
+        Command::Remove { packages } => !packages.is_empty(),
+        Command::InstallLocal { packages, .. } => !packages.is_empty(),
+        Command::Sync
+        | Command::Update { .. }
+        | Command::Upgrade { .. }
+        | Command::Autoremove
+        | Command::Clean { .. } => true,
+        _ => false,
+    }
+}
+
+/// Re-run the current binary through sudo when a privileged command is run as
+/// a normal user. This is deliberately conservative: it only happens on a
+/// terminal, never inside an already-elevated process, and can be disabled
+/// with REI_NO_ELEVATE=1.
+fn elevate() -> Result<()> {
+    if std::env::var_os("REI_ELEVATED").is_some() {
+        bail!("this command needs root; run it with sudo");
+    }
+    if std::env::var_os("REI_NO_ELEVATE").is_some() {
+        bail!("this command needs root; run it with sudo");
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("this command needs root; run it with sudo");
+    }
+    let sudo = sudo_binary().context("this command needs root, but sudo is not installed")?;
+    let exe = std::env::current_exe().context("finding the rei binary")?;
+
+    let mut command = ProcessCommand::new(sudo);
+    command
+        .arg("--")
+        .arg(exe)
+        .args(std::env::args_os().skip(1))
+        .env("REI_ELEVATED", "1");
+
+    #[cfg(unix)]
+    {
+        let err = command.exec();
+        Err(err).context("running sudo")
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().context("running sudo")?;
+        if !status.success() {
+            bail!("sudo failed");
+        }
+        Ok(())
+    }
+}
+
+fn sudo_binary() -> Option<PathBuf> {
+    let fixed = PathBuf::from("/usr/bin/sudo");
+    if fixed.is_file() {
+        Some(fixed)
+    } else {
+        which("sudo")
+    }
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
 fn run(cli: Cli) -> Result<()> {
     if let Command::Completions { shell } = &cli.command {
         let mut cmd = Cli::command();
-        clap_complete::generate(shell.clone(), &mut cmd, "rei", &mut std::io::stdout());
+        clap_complete::generate(*shell, &mut cmd, "rei", &mut std::io::stdout());
         return Ok(());
     }
 
     let config = Config::load()?;
+    ui::apply_mode(config.color, cli.no_color);
     let assume_yes = cli.yes;
 
     match cli.command {
@@ -242,45 +420,45 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             ui::section("package");
-            println!("  {:<12} {}", ui::dim("name:"), info.name);
-            println!("  {:<12} {}", ui::dim("version:"), info.version);
-            println!("  {:<12} {}", ui::dim("repo:"), info.repo);
-            println!("  {:<12} {}", ui::dim("description:"), info.description);
+            println!("  {} {}", ui::label("name:", 12), info.name);
+            println!("  {} {}", ui::label("version:", 12), info.version);
+            println!("  {} {}", ui::label("repo:", 12), info.repo);
+            println!("  {} {}", ui::label("description:", 12), info.description);
             if !info.url.is_empty() {
-                println!("  {:<12} {}", ui::dim("url:"), info.url);
+                println!("  {} {}", ui::label("url:", 12), info.url);
             }
-            println!("  {:<12} {}", ui::dim("arch:"), info.arch);
+            println!("  {} {}", ui::label("arch:", 12), info.arch);
             println!(
-                "  {:<12} {}",
-                ui::dim("download:"),
+                "  {} {}",
+                ui::label("download:", 12),
                 ui::human_size(info.size)
             );
             println!(
-                "  {:<12} {}",
-                ui::dim("installed:"),
+                "  {} {}",
+                ui::label("installed:", 12),
                 ui::human_size(info.isize)
             );
-            println!("  {:<12} {}", ui::dim("packager:"), info.packager);
+            println!("  {} {}", ui::label("packager:", 12), info.packager);
             println!(
-                "  {:<12} {}",
-                ui::dim("build date:"),
+                "  {} {}",
+                ui::label("build date:", 12),
                 ui::human_time(info.build_date)
             );
             if let Some(date) = info.install_date {
                 println!(
-                    "  {:<12} {}",
-                    ui::dim("install date:"),
+                    "  {} {}",
+                    ui::label("install date:", 12),
                     ui::human_time(date)
                 );
             }
-            println!("  {:<12} {}", ui::dim("reason:"), info.reason);
+            println!("  {} {}", ui::label("reason:", 12), info.reason);
             println!(
-                "  {:<12} {}",
-                ui::dim("installed:"),
+                "  {} {}",
+                ui::label("installed:", 12),
                 if info.installed { "yes" } else { "no" }
             );
             if info.installed {
-                println!("  {:<12} {}", ui::dim("files:"), info.file_count);
+                println!("  {} {}", ui::label("files:", 12), info.file_count);
             }
             for (label, values) in [
                 ("licenses", &info.licenses),
@@ -293,8 +471,8 @@ fn run(cli: Cli) -> Result<()> {
             ] {
                 if !values.is_empty() {
                     println!(
-                        "  {:<12} {}",
-                        ui::dim(&format!("{label}:")),
+                        "  {} {}",
+                        ui::label(&format!("{label}:"), 12),
                         values.join(" ")
                     );
                 }
@@ -338,7 +516,11 @@ fn run(cli: Cli) -> Result<()> {
             packages,
             download_only,
             reinstall,
+            as_deps,
         } => {
+            if packages.is_empty() {
+                bail!("no packages given");
+            }
             ui::require_root("install")?;
             let mut rei = alpm::Rei::open(config)?;
             let opts = TxOptions {
@@ -346,10 +528,14 @@ fn run(cli: Cli) -> Result<()> {
                 download_only,
                 needed: !reinstall,
                 prefetch: true,
+                as_deps,
             };
             rei.install(&packages, &opts)?;
         }
         Command::Remove { packages } => {
+            if packages.is_empty() {
+                bail!("no packages given");
+            }
             ui::require_root("remove")?;
             let mut rei = alpm::Rei::open(config)?;
             let opts = TxOptions {
@@ -369,6 +555,18 @@ fn run(cli: Cli) -> Result<()> {
             ui::require_root("update")?;
             let mut rei = alpm::Rei::open(config)?;
             rei.sync()?;
+            let opts = TxOptions {
+                assume_yes,
+                download_only,
+                prefetch: true,
+                ..TxOptions::default()
+            };
+            rei.sysupgrade(&opts)?;
+        }
+        Command::Upgrade { download_only } => {
+            ui::require_root("upgrade")?;
+            let mut rei = alpm::Rei::open(config)?;
+            ui::info("using the databases already on disk; run 'rei -s' to refresh them");
             let opts = TxOptions {
                 assume_yes,
                 download_only,
@@ -442,19 +640,19 @@ fn run(cli: Cli) -> Result<()> {
             }
             ui::section("system");
             println!(
-                "  {:<16} {}",
-                ui::dim("db path:"),
+                "  {} {}",
+                ui::label("db path:", 16),
                 rei.config.db_path.display()
             );
             println!(
-                "  {:<16} {}",
-                ui::dim("cache:"),
+                "  {} {}",
+                ui::label("cache:", 16),
                 ui::human_size(rei.cache_size() as i64)
             );
-            println!("  {:<16} {}", ui::dim("orphans:"), rei.orphans().len());
+            println!("  {} {}", ui::label("orphans:", 16), rei.orphans().len());
             println!(
-                "  {:<16} {}",
-                ui::dim("keyring:"),
+                "  {} {}",
+                ui::label("keyring:", 16),
                 if rei.config.gpg_dir.is_dir() {
                     ui::green("present")
                 } else {
@@ -466,13 +664,17 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Aur { command } => return run_aur(command, config, assume_yes),
-        Command::InstallLocal { packages } => {
+        Command::InstallLocal { packages, as_deps } => {
+            if packages.is_empty() {
+                bail!("no package files given");
+            }
             ui::require_root("_install-local")?;
             let mut rei = alpm::Rei::open(config)?;
             let opts = TxOptions {
                 assume_yes,
                 needed: true,
                 prefetch: false,
+                as_deps,
                 ..TxOptions::default()
             };
             rei.install_local(&packages, &opts)?;
@@ -600,41 +802,41 @@ fn resolve_sandbox(force: bool, disable: bool, default: bool) -> bool {
 
 fn print_aur_info(pkg: &aur::AurPackage) {
     ui::section("AUR package");
-    println!("  {:<16} {}", ui::dim("name:"), pkg.name);
-    println!("  {:<16} {}", ui::dim("version:"), pkg.version);
+    println!("  {} {}", ui::label("name:", 16), pkg.name);
+    println!("  {} {}", ui::label("version:", 16), pkg.version);
     println!(
-        "  {:<16} {}",
-        ui::dim("description:"),
+        "  {} {}",
+        ui::label("description:", 16),
         pkg.description.as_deref().unwrap_or("")
     );
     println!(
-        "  {:<16} {}",
-        ui::dim("maintainer:"),
+        "  {} {}",
+        ui::label("maintainer:", 16),
         pkg.maintainer.as_deref().unwrap_or("orphan")
     );
-    println!("  {:<16} {}", ui::dim("votes:"), pkg.num_votes);
-    println!("  {:<16} {:.2}", ui::dim("popularity:"), pkg.popularity);
+    println!("  {} {}", ui::label("votes:", 16), pkg.num_votes);
+    println!("  {} {:.2}", ui::label("popularity:", 16), pkg.popularity);
     println!(
-        "  {:<16} {}",
-        ui::dim("out of date:"),
+        "  {} {}",
+        ui::label("out of date:", 16),
         pkg.out_of_date.map(|_| "yes").unwrap_or("no")
     );
     println!(
-        "  {:<16} {}",
-        ui::dim("first submitted:"),
+        "  {} {}",
+        ui::label("first submitted:", 16),
         ui::human_time(pkg.first_submitted)
     );
     println!(
-        "  {:<16} {}",
-        ui::dim("last modified:"),
+        "  {} {}",
+        ui::label("last modified:", 16),
         ui::human_time(pkg.last_modified)
     );
     if let Some(url) = &pkg.url {
-        println!("  {:<16} {}", ui::dim("url:"), url);
+        println!("  {} {}", ui::label("url:", 16), url);
     }
     if let Some(base) = &pkg.package_base {
         if base != &pkg.name {
-            println!("  {:<16} {}", ui::dim("package base:"), base);
+            println!("  {} {}", ui::label("package base:", 16), base);
         }
     }
     for (label, values) in [
@@ -648,10 +850,53 @@ fn print_aur_info(pkg: &aur::AurPackage) {
     ] {
         if !values.is_empty() {
             println!(
-                "  {:<16} {}",
-                ui::dim(&format!("{label}:")),
+                "  {} {}",
+                ui::label(&format!("{label}:"), 16),
                 values.join(" ")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_shortcut(input: &str) -> Vec<String> {
+        translated_args(
+            std::iter::once("rei")
+                .chain(input.split_whitespace())
+                .map(String::from)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn translates_shortcuts_without_overloading_letters() {
+        assert_eq!(parse_shortcut("-i firefox"), ["rei", "install", "firefox"]);
+        assert_eq!(parse_shortcut("-r firefox"), ["rei", "remove", "firefox"]);
+        assert_eq!(parse_shortcut("-s"), ["rei", "sync"]);
+        assert_eq!(parse_shortcut("-u"), ["rei", "upgrade"]);
+        assert_eq!(parse_shortcut("-su"), ["rei", "update"]);
+        assert_eq!(parse_shortcut("-f bash"), ["rei", "search", "bash"]);
+        assert_eq!(parse_shortcut("-q bash"), ["rei", "info", "bash"]);
+        assert_eq!(parse_shortcut("-l"), ["rei", "list"]);
+        assert_eq!(parse_shortcut("-p bash"), ["rei", "files", "bash"]);
+        assert_eq!(parse_shortcut("-w /bin/bash"), ["rei", "owns", "/bin/bash"]);
+        assert_eq!(parse_shortcut("-o"), ["rei", "orphans"]);
+        assert_eq!(parse_shortcut("-or"), ["rei", "autoremove"]);
+        assert_eq!(parse_shortcut("-c"), ["rei", "clean"]);
+        assert_eq!(parse_shortcut("-d"), ["rei", "doctor"]);
+        assert_eq!(parse_shortcut("-ai yay"), ["rei", "aur", "install", "yay"]);
+        assert_eq!(parse_shortcut("-ab yay"), ["rei", "aur", "build", "yay"]);
+        assert_eq!(parse_shortcut("-af yay"), ["rei", "aur", "search", "yay"]);
+        assert_eq!(parse_shortcut("-aq yay"), ["rei", "aur", "info", "yay"]);
+    }
+
+    #[test]
+    fn leaves_regular_commands_and_global_flags_alone() {
+        assert_eq!(parse_shortcut("search bash"), ["rei", "search", "bash"]);
+        assert_eq!(parse_shortcut("-y -su"), ["rei", "-y", "update"]);
+        assert_eq!(parse_shortcut("--help"), ["rei", "--help"]);
     }
 }

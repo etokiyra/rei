@@ -69,9 +69,10 @@ fn fetch_one(client: &Client, multi: &MultiProgress, job: &Job) -> Result<()> {
     let bar = multi.add(
         ProgressBar::new(job.size.max(0) as u64).with_style(
             ProgressStyle::with_template(
-                "{spinner:.magenta} {msg:30} {bytes:>10}/{total_bytes:>10} {bar:28.magenta/black} {eta:>4}",
+                "{spinner} {msg:30} {bytes:>10}/{total_bytes:>10} [{bar:28}] {eta:>4}",
             )?
-            .progress_chars("█▓░"),
+            .progress_chars("=>-")
+            .tick_chars("|/-\\"),
         ),
     );
     bar.set_message(job.name.clone());

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +66,7 @@ pub struct TxOptions {
     pub download_only: bool,
     pub needed: bool,
     pub prefetch: bool,
+    pub as_deps: bool,
 }
 
 #[derive(Default)]
@@ -297,9 +299,21 @@ impl Rei {
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        match self.alpm.syncdbs_mut().update(false) {
-            Ok(_) => ui::ok("synchronised repositories"),
-            Err(err) => ui::warn(&format!("repository sync: {err}")),
+        ui::section("repositories");
+        for (name, packages, mirrors) in self.repos() {
+            println!(
+                "  {:<12} {:>6} packages  {} mirror{}",
+                name,
+                packages,
+                mirrors,
+                if mirrors == 1 { "" } else { "s" }
+            );
+        }
+        // Always force a full database refresh (pacman -Syy semantics).
+        match self.alpm.syncdbs_mut().update(true) {
+            Ok(true) => ui::ok("repository databases updated"),
+            Ok(false) => ui::ok("repository databases already up to date"),
+            Err(err) => bail!("repository sync failed: {err}"),
         }
         Ok(())
     }
@@ -308,13 +322,16 @@ impl Rei {
         if targets.is_empty() {
             bail!("no packages given");
         }
-        let flags = if opts.download_only {
+        let mut flags = if opts.download_only {
             TransFlag::DOWNLOAD_ONLY
         } else if opts.needed {
             TransFlag::NEEDED
         } else {
             TransFlag::NONE
         };
+        if opts.as_deps {
+            flags |= TransFlag::ALL_DEPS;
+        }
         self.alpm.trans_init(flags)?;
 
         for target in targets {
@@ -387,7 +404,11 @@ impl Rei {
         if paths.is_empty() {
             bail!("no package files given");
         }
-        self.alpm.trans_init(TransFlag::NEEDED)?;
+        let mut flags = TransFlag::NEEDED;
+        if opts.as_deps {
+            flags |= TransFlag::ALL_DEPS;
+        }
+        self.alpm.trans_init(flags)?;
         for path in paths {
             let loaded = self
                 .alpm
@@ -453,6 +474,26 @@ impl Rei {
             return Err(anyhow::anyhow!(message));
         }
 
+        if self.alpm.trans_add().is_empty() && self.alpm.trans_remove().is_empty() {
+            ui::ok("nothing to do");
+            let _ = self.alpm.trans_release();
+            return Ok(());
+        }
+
+        let (adds, removes, download) = self.print_transaction();
+        if !opts.assume_yes && !opts.download_only && ui::is_interactive() {
+            println!(
+                "\n  {} to add, {} to remove, {} to download",
+                adds,
+                removes,
+                ui::human_size(download)
+            );
+            if !ui::confirm("Proceed with the transaction?", true) {
+                let _ = self.alpm.trans_release();
+                bail!("aborted");
+            }
+        }
+
         if opts.prefetch {
             let jobs = self.download_jobs();
             if !jobs.is_empty() {
@@ -462,13 +503,47 @@ impl Rei {
             }
         }
 
-        let result = self.alpm.trans_commit().map_err(|err| {
-            print_commit_error(&err);
-            err
+        let result = self.alpm.trans_commit().inspect_err(|err| {
+            print_commit_error(err);
         });
         let _ = self.alpm.trans_release();
         result?;
         Ok(())
+    }
+
+    fn print_transaction(&self) -> (usize, usize, i64) {
+        ui::section("transaction");
+        let mut adds = 0;
+        let mut removes = 0;
+        let mut download = 0i64;
+
+        for pkg in self.alpm.trans_add().iter() {
+            adds += 1;
+            download += pkg.download_size().max(0);
+            let local = self.alpm.localdb().pkg(pkg.name()).ok();
+            let (operation, version) = match local {
+                None => ("install", pkg.version().to_string()),
+                Some(old) if old.version() == pkg.version() => {
+                    ("reinstall", pkg.version().to_string())
+                }
+                Some(old) => {
+                    let operation = if pkg.version().vercmp(old.version()) == Ordering::Less {
+                        "downgrade"
+                    } else {
+                        "upgrade"
+                    };
+                    (operation, format!("{} -> {}", old.version(), pkg.version()))
+                }
+            };
+            println!("  {:<10} {:<32} {}", operation, pkg.name(), version);
+        }
+
+        for pkg in self.alpm.trans_remove().iter() {
+            removes += 1;
+            println!("  {:<10} {:<32} {}", "remove", pkg.name(), pkg.version());
+        }
+
+        (adds, removes, download)
     }
 
     fn download_jobs(&self) -> Vec<Job> {
@@ -537,6 +612,8 @@ fn event_cb(event: AnyEvent, _: &mut ()) {
             }
         }
         Event::DatabaseMissing(event) => ui::warn(&format!("database missing: {}", event.dbname())),
+        Event::RetrieveStart => ui::info("retrieving repository databases"),
+        Event::RetrieveFailed => ui::warn("repository database retrieval failed"),
         Event::OptDepRemoval(event) => ui::info(&format!(
             "{} is an optional dependency for {}",
             event.optdep(),
@@ -605,7 +682,7 @@ fn question_cb(mut question: AnyQuestion, mode: &mut QuestionMode) {
                 let index = if mode.assume_yes {
                     0
                 } else {
-                    ui::prompt(&format!("Choice [1]: "))
+                    ui::prompt("Choice [1]: ")
                         .parse::<usize>()
                         .ok()
                         .and_then(|n| n.checked_sub(1))

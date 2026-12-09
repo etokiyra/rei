@@ -17,13 +17,23 @@ adds its own parallel downloader, AUR client, safety review and terminal UI.
 - **Real libalpm transactions** for install, remove, upgrade and download-only.
 - **Parallel package prefetch** into the pacman cache with SHA-256 checks,
   before libalpm commits. Progress bars, resumable cache hits, mirror fallback.
+- **Transaction summary** before commit: installs, upgrades, reinstalls,
+  removals and total download size.
 - **Fast queries** against the existing sync databases: search, info, files,
   owns, orphans, list.
 - **AUR support**: search, info, build and install.
+- **Recursive AUR dependencies**: repository dependencies and AUR dependencies
+  are resolved, reviewed and built in dependency order. AUR dependencies are
+  not silently skipped.
 - **AUR safety review**: static PKGBUILD analysis, maintainer/vote/out-of-date
-  metadata, high-risk confirmation, optional bubblewrap build sandbox.
+  metadata, high-risk confirmation, optional bubblewrap build sandbox. Every
+  AUR dependency in a plan is reviewed too.
 - **No root AUR builds**: `makepkg` runs as your user; `sudo` is used only for
-  the final libalpm install.
+  the final libalpm installs.
+- **Self-elevation**: run `rei -su` as a normal user and rei re-runs itself
+  through `sudo` when the command really needs root.
+- **ASCII UI**: neutral colours, plain `+---+` tables and `=>-` progress bars,
+  so it looks right in a TTY, over SSH and in logs.
 - **JSON output** for search/info/list, shell completions, `NO_COLOR`.
 - **Pacman-compatible configuration**: reads `/etc/pacman.conf`, mirrorlists,
   `SigLevel`, `CacheDir`, `IgnorePkg`, `NoUpgrade`, `NoExtract` and repo order.
@@ -58,8 +68,9 @@ rei list                      installed packages
 rei install <pkg|file...>     install packages or local package files
 rei install --download-only   only fetch packages into the cache
 rei remove <pkg...>           remove packages and unneeded dependencies
-rei sync                      refresh repository databases
-rei update                    sync + system upgrade
+rei sync                      force-refresh every repository database
+rei upgrade                   upgrade from the databases already on disk
+rei update                    force-refresh, then upgrade
 rei files <package>           files installed by a package
 rei owns <path>               which package owns a path
 rei orphans                   orphaned dependencies
@@ -78,30 +89,61 @@ rei aur build <package>
 rei aur install <package>
 ```
 
-Useful flags:
+### Shortcuts
+
+Every shortcut is lowercase, and one letter has exactly one meaning here:
 
 ```text
---yes             answer yes to transaction and safety prompts
---no-color        disable colour
+-i  install          -r  remove           -s  sync
+-u  upgrade          -su update           -f  search
+-q  info             -l  list             -p  files
+-w  owns             -o  orphans          -or autoremove
+-c  clean            -d  doctor
+
+-ai aur install      -ab aur build
+-af aur search       -aq aur info
+```
+
+`-su` reads as "sync + upgrade" and is the same as `rei update`. `-u` alone
+never touches the databases; it only upgrades from what is already on disk.
+`-f` is "find", `-p` is "paths", and `-q` is "query", because `s` and `i` are
+already taken by sync and install.
+
+Global flags:
+
+```text
+-y, --yes         answer yes to transaction and safety prompts
+-n, --no-color    disable colour
+-v, --version     print the version
 --json            machine-readable output (search/info/list/aur search/info)
+--asdeps          install packages as dependencies (used by AUR plans)
 --no-sandbox      build AUR packages without bubblewrap
 --skip-deps       continue when AUR build dependencies are missing
 ```
 
+`rei sync` and the sync half of `rei update` always force a full refresh of
+every configured repository every time; they do not trust conditional HTTP
+metadata. `rei upgrade` (`-u`) never refreshes anything.
+
+Privileged commands (`install`, `remove`, `sync`, `upgrade`, `update`,
+`autoremove`, `clean`) self-elevate through `sudo` when run from an interactive
+terminal. Set `REI_NO_ELEVATE=1` to disable that and use plain `sudo` yourself.
+
 ## Examples
 
 ```sh
-rei search firefox
-rei info firefox
-sudo rei install firefox
-sudo rei update
-rei orphans
-sudo rei autoremove
+rei -f firefox
+rei -q firefox
+rei -i firefox          # asks for sudo only if it needs it
+rei -su                 # force-refresh + upgrade
+rei -u                  # upgrade from the already-synced databases
+rei -o
+rei -or
 
-rei aur search yay
-rei aur info yay
-rei aur build yay
-rei aur install yay
+rei -af yay
+rei -aq yay
+rei -ab yay
+rei -ai yay             # resolves and builds AUR dependencies too
 ```
 
 ## AUR safety model
@@ -120,6 +162,14 @@ Every `rei aur build` / `rei aur install` runs these checks before building:
 The report is colour-coded. Medium risk asks for confirmation; high risk asks
 you to type the package name. `--yes` bypasses the review for scripts, but the
 report is still printed.
+
+`rei aur install` first prints the whole plan: repository dependencies, then
+AUR packages in build order. Every AUR entry is cloned and reviewed before any
+privileged action, so aborting on a suspicious dependency changes nothing. It
+installs the repository dependencies in one libalpm transaction, builds each
+AUR dependency as your user, installs it with a small `sudo` handoff, and only
+then builds the package you asked for. Dependency packages are marked
+`--asdeps`, so the target stays the only explicit package.
 
 The build itself runs as your user. With `bwrap` available and sandboxing on,
 `makepkg` runs in a bubblewrap sandbox with a read-only root, a writable build
@@ -154,7 +204,7 @@ color = "auto"  # auto, always, never
 src/config.rs    pacman.conf/mirrorlist parser, rei.conf
 src/alpm.rs      libalpm handle, queries, transactions, event/question UI
 src/download.rs  parallel prefetch with SHA-256 and progress bars
-src/aur.rs       AUR RPC, git checkout, srcinfo, makepkg, install handoff
+src/aur.rs       AUR RPC, dependency planning, git checkout, srcinfo, makepkg, install handoff
 src/safety.rs    PKGBUILD rules and AUR metadata scoring
 src/ui.rs        colours, tables, prompts, size/time formatting
 ```
@@ -178,7 +228,6 @@ the transaction. Measure it on your machine rather than trusting a slogan.
 ## Roadmap
 
 - Parallel repository database sync.
-- Recursive AUR dependency builds.
 - Package diff / file-list comparison between versions.
 - A TUI (`rei` with no subcommand) and richer transaction progress.
 - Keyring/trust management UI.

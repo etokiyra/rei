@@ -1,45 +1,82 @@
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
-use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL};
-use owo_colors::OwoColorize;
+use comfy_table::{Cell, ContentArrangement, Table, presets::ASCII_FULL_CONDENSED};
 
-pub const MAGENTA: (u8, u8, u8) = (212, 92, 146);
-pub const CYAN: (u8, u8, u8) = (86, 182, 194);
-pub const GREEN: (u8, u8, u8) = (126, 186, 122);
-pub const YELLOW: (u8, u8, u8) = (214, 182, 106);
-pub const RED: (u8, u8, u8) = (219, 107, 107);
-pub const DIM: (u8, u8, u8) = (128, 128, 136);
+use crate::config::ColorMode;
+
+/// The whole interface is deliberately ASCII: no box-drawing characters, no
+/// icons, no Unicode arrows. It has to look right in a Linux TTY, over SSH, in
+/// `script`, and in CI logs.
+static COLOR: AtomicBool = AtomicBool::new(false);
 
 pub fn init(no_color: bool) {
-    let color = !no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
-    owo_colors::set_override(color);
+    let enabled = !no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
+    COLOR.store(enabled, Ordering::Relaxed);
+}
+
+/// Apply the `[ui] color` setting from rei.conf after the configuration has
+/// been read. `--no-color` always wins.
+pub fn apply_mode(mode: ColorMode, no_color: bool) {
+    let enabled = if no_color || std::env::var_os("NO_COLOR").is_some() {
+        false
+    } else {
+        match mode {
+            ColorMode::Always => true,
+            ColorMode::Never => false,
+            ColorMode::Auto => io::stdout().is_terminal(),
+        }
+    };
+    COLOR.store(enabled, Ordering::Relaxed);
+}
+
+fn paint(code: &str, text: &str) -> String {
+    if COLOR.load(Ordering::Relaxed) {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+pub fn bold(text: &str) -> String {
+    paint("1", text)
 }
 
 pub fn brand(text: &str) -> String {
-    text.truecolor(MAGENTA.0, MAGENTA.1, MAGENTA.2)
-        .bold()
-        .to_string()
+    bold(text)
+}
+
+pub fn accent(text: &str) -> String {
+    paint("1;34", text)
 }
 
 pub fn dim(text: &str) -> String {
-    text.truecolor(DIM.0, DIM.1, DIM.2).to_string()
+    paint("2", text)
+}
+
+/// Pad a label to a visible width, then dim it. Padding has to happen before
+/// the escape sequences are added or the columns will drift.
+pub fn label(text: &str, width: usize) -> String {
+    dim(&format!("{text:<width$}"))
 }
 
 pub fn green(text: &str) -> String {
-    text.truecolor(GREEN.0, GREEN.1, GREEN.2).to_string()
+    paint("32", text)
 }
 
 pub fn yellow(text: &str) -> String {
-    text.truecolor(YELLOW.0, YELLOW.1, YELLOW.2).to_string()
+    paint("33", text)
 }
 
 pub fn red(text: &str) -> String {
-    text.truecolor(RED.0, RED.1, RED.2).bold().to_string()
+    paint("1;31", text)
 }
 
+/// Kept for the safety report, which uses a calm blue for informational
+/// findings.
 pub fn cyan(text: &str) -> String {
-    text.truecolor(CYAN.0, CYAN.1, CYAN.2).to_string()
+    paint("36", text)
 }
 
 pub fn header() {
@@ -51,23 +88,23 @@ pub fn header() {
 }
 
 pub fn section(title: &str) {
-    println!("\n{} {}", brand("::"), title.bold());
+    println!("\n{} {}", accent("==>"), bold(title));
 }
 
 pub fn ok(msg: &str) {
-    println!("{} {}", green("ok"), msg);
+    println!("{} {}", green("  ok"), msg);
 }
 
 pub fn warn(msg: &str) {
-    eprintln!("{} {}", yellow("warning:"), msg);
+    eprintln!("{} {}", yellow("warn"), msg);
 }
 
 pub fn error(msg: &str) {
-    eprintln!("{} {}", red("error:"), msg);
+    eprintln!("{} {}", red("fail"), msg);
 }
 
 pub fn info(msg: &str) {
-    println!("{} {}", cyan("->"), msg);
+    println!("{} {}", accent("  ->"), msg);
 }
 
 pub fn human_size(bytes: i64) -> String {
@@ -103,13 +140,13 @@ pub fn terminal_width() -> u16 {
     terminal_size::terminal_size()
         .map(|(w, _)| w.0)
         .unwrap_or(100)
-        .max(60)
+        .max(40)
 }
 
 pub fn new_table(headers: &[&str]) -> Table {
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
+        .load_preset(ASCII_FULL_CONDENSED)
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_width(terminal_width());
     table.set_header(headers.iter().map(|h| Cell::new(*h)).collect::<Vec<_>>());
@@ -120,8 +157,8 @@ pub fn print_table(table: &Table) {
     println!("{table}");
 }
 
-pub fn prompt(prompt: &str) -> String {
-    print!("{prompt}");
+pub fn prompt(text: &str) -> String {
+    print!("{text}");
     let _ = io::stdout().flush();
     let mut line = String::new();
     let _ = io::stdin().read_line(&mut line);
@@ -137,7 +174,7 @@ pub fn prompt_secret(text: &str) -> String {
 pub fn confirm(text: &str, default: bool) -> bool {
     let hint = if default { "[Y/n]" } else { "[y/N]" };
     loop {
-        let answer = prompt(&format!("{} {} ", text.bold(), hint));
+        let answer = prompt(&format!("{} {} ", bold(text), hint));
         let answer = answer.trim().to_lowercase();
         if answer.is_empty() {
             return default;
@@ -148,6 +185,10 @@ pub fn confirm(text: &str, default: bool) -> bool {
             _ => warn("please answer y or n"),
         }
     }
+}
+
+pub fn is_interactive() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
 pub fn is_root() -> bool {

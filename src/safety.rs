@@ -1,6 +1,5 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_colors::OwoColorize;
 use regex::Regex;
 
 use crate::aur::AurPackage;
@@ -50,16 +49,15 @@ impl Report {
                 .line
                 .map(|line| format!("line {line}"))
                 .unwrap_or_else(|| "metadata".to_string());
-            let (tag, color) = match finding.level {
-                Level::Info => ("info", ui::cyan("info")),
-                Level::Warn => ("warn", ui::yellow("warn")),
-                Level::Danger => ("danger", ui::red("danger")),
+            let (tag, paint) = match finding.level {
+                Level::Info => ("info", ui::cyan as fn(&str) -> String),
+                Level::Warn => ("warn", ui::yellow as fn(&str) -> String),
+                Level::Danger => ("danger", ui::red as fn(&str) -> String),
             };
-            let _ = tag;
             println!(
-                "  {:<8} {:<10} {}",
-                color,
-                ui::dim(&location),
+                "  {} {} {}",
+                paint(&format!("{tag:<8}")),
+                ui::label(&location, 10),
                 finding.message
             );
             println!("           {} {}", ui::dim("rule:"), finding.rule);
@@ -71,7 +69,7 @@ impl Report {
         };
         println!(
             "\n  {} {}   {} {} sources, {} checksums, {} SKIP",
-            "risk:".bold(),
+            ui::bold("risk:"),
             risk,
             ui::dim("|"),
             self.checksums.source_count,
