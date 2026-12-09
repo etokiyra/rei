@@ -1,3 +1,5 @@
+[![ci](https://github.com/etokiyra/rei/actions/workflows/ci.yml/badge.svg)](https://github.com/etokiyra/rei/actions/workflows/ci.yml)
+
 # rei
 
 A package manager for Arch-based distributions, written in Rust.
