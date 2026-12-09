@@ -1,0 +1,131 @@
+.TH REI 1 "2026-12-09" "rei 0.2.0" "Kawori Linux"
+.SH NAME
+rei \- fast, safe package manager for Arch-based distributions
+.SH SYNOPSIS
+.B rei
+[\fIOPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]
+.SH DESCRIPTION
+.B rei
+talks to libalpm directly instead of running the pacman binary. It reads
+/etc/pacman.conf, shares pacman's local database and package cache, and adds
+parallel prefetching, a transaction summary, recursive AUR dependency builds
+and a PKGBUILD safety review.
+.PP
+Privileged commands self-elevate through sudo when rei is run from an
+interactive terminal. Set REI_NO_ELEVATE=1 to disable that.
+.SH COMMANDS
+.TP
+.B search \fITERM\fR...
+Search the configured repositories.
+.TP
+.B info \fIPACKAGE\fR
+Show package details.
+.TP
+.B list
+List installed packages.
+.TP
+.B install \fIPACKAGE|FILE\fR...
+Install packages or local package files. Use --download-only to only fill the
+package cache, --reinstall to reinstall, and --asdeps to mark the targets as
+dependencies.
+.TP
+.B remove \fIPACKAGE\fR...
+Remove packages and their unneeded dependencies.
+.TP
+.B sync
+Force-refresh every configured repository database.
+.TP
+.B upgrade
+Upgrade installed packages from the databases already on disk.
+.TP
+.B update
+Force-refresh every repository, then upgrade.
+.TP
+.B files \fIPACKAGE\fR
+List the files installed by a package.
+.TP
+.B owns \fIPATH\fR
+Show which package owns a path.
+.TP
+.B orphans
+List dependency packages that nothing needs.
+.TP
+.B autoremove
+Remove orphaned dependency packages.
+.TP
+.B clean
+Remove cached package files.
+.TP
+.B doctor
+Run package-manager health checks.
+.TP
+.B aur search \fITERM\fR...
+Search the AUR.
+.TP
+.B aur info \fIPACKAGE\fR
+Show AUR package information.
+.TP
+.B aur build \fIPACKAGE\fR
+Clone, review and build an AUR package without installing it.
+.TP
+.B aur install \fIPACKAGE\fR
+Resolve, review, build and install an AUR package and its dependencies.
+.SH SHORTCUTS
+Every shortcut is lowercase, and one letter has exactly one meaning:
+.PP
+.nf
+-i   install        -r   remove        -s   sync
+-u   upgrade        -su  update        -f   search
+-q   info           -l   list          -p   files
+-w   owns           -o   orphans       -or  autoremove
+-c   clean          -d   doctor
+-ai  aur install    -ab  aur build     -af  aur search
+-aq  aur info
+.fi
+.SS Global options
+.TP
+.B -y, --yes
+Answer yes to transaction and safety prompts.
+.TP
+.B -n, --no-color
+Disable colour. NO_COLOR is also honoured.
+.TP
+.B -v, --version
+Print the version.
+.TP
+.B --json
+Machine-readable output for search, info, list, aur search and aur info.
+.TP
+.B --no-sandbox
+Build AUR packages without bubblewrap.
+.TP
+.B --skip-deps
+Continue when AUR build dependencies are missing.
+.SH AUR SAFETY
+Every AUR package in a plan, including dependencies, is cloned and reviewed
+before anything is installed. The review checks PKGBUILD rules such as
+pipe-to-shell, eval, sudo, destructive commands, missing checksums and plain
+HTTP sources, plus AUR metadata such as an orphaned maintainer, an out-of-date
+flag, low votes or a very new package.
+.PP
+AUR builds run as the calling user. Only the final libalpm installs use sudo.
+.SH FILES
+.TP
+.I /etc/pacman.conf
+Repositories, mirrorlists, signature levels, cache directories and
+ParallelDownloads.
+.TP
+.I /etc/rei/rei.conf
+Optional system-wide rei settings.
+.TP
+.I ~/.config/rei/rei.conf
+Optional per-user settings.
+.TP
+.I /var/lib/pacman
+The shared libalpm database.
+.TP
+.I /var/cache/pacman/pkg
+The shared package cache.
+.SH SEE ALSO
+.BR pacman (8),
+.BR makepkg (8)

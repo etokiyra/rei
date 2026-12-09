@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0
+## 0.2.0
 
 - Initial standalone `rei` package manager for Arch-based distributions.
 - libalpm-backed search, info, list, files, owns, orphans, install, remove,
